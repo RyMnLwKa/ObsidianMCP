@@ -5,6 +5,7 @@ import signal
 from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 import anyio
 from pydantic import ValidationError
+import sys
 
 from mcp.server import MCPServer
 from mcp.server.stdio import stdio_server
@@ -12,11 +13,18 @@ import mcp_types as types
 from mcp.shared.message import SessionMessage
 
 from pathlib import Path
+from dataclasses import dataclass, field
 import os
 import re
 import io
 import base64
 from typing import Optional
+
+try:
+    from PIL import Image
+    _PIL_AVAILABLE = True
+except ImportError:
+    _PIL_AVAILABLE = False
 
 from config import (
     MCP_TRANSPORT as TRANSPORT,
@@ -30,7 +38,6 @@ from config import (
     MAX_TOTAL_EMBED_BYTES,
     IMAGE_MIME_TYPES,
     IMAGE_SUFFIXES,
-    PIL_AVAILABLE as _PIL_AVAILABLE,
     WS_HOST,
     WS_PORT,
     SEARCH_CONTEXT_BEFORE,
@@ -42,7 +49,26 @@ from config import (
 mcp = MCPServer("ObsidianReader")
 server = mcp._lowlevel_server
 
-_image_cache: dict[tuple[str, str], Optional[Path]] = {}
+@dataclass
+class FileEntity:
+    name: str
+    path: Path
+    st_mtime_ns: int
+    size: int
+    content: str
+    lower: str
+    #embedding: Optional[list[float]] = None   # слот под будущий семантик сёрч
+
+@dataclass(eq=False)
+class DirNode:
+    name: str
+    path: Path
+    dirs: dict[str, "DirNode"] = field(default_factory=dict)
+    files: dict[str, FileEntity] = field(default_factory=dict)
+
+_index: DirNode = DirNode(OBSIDIAN_VAULT.name, OBSIDIAN_VAULT) #root
+_image_index: dict[str, Path] = {}
+_index_ready: bool = False
 
 def _resolve_safe(path: str, must_exist: bool = True) -> Path:
     full_path = (OBSIDIAN_VAULT / path).resolve() if path else OBSIDIAN_VAULT
@@ -57,6 +83,54 @@ def _resolve_safe(path: str, must_exist: bool = True) -> Path:
 
 def _is_ignored(path: Path) -> bool:
     return any(part in IGNORE_DIRS for part in path.parts)
+
+
+def _put_new_dir(root: Path):
+    _get_node(root, create=True)
+    for path in root.rglob("*"):  # os.walk может быть оптимальнее (rglob отдает файлы и проверки уже постфактум)
+        path_parts = path.relative_to(OBSIDIAN_VAULT).parts
+        if any(part in IGNORE_DIRS for part in path_parts):
+            continue
+        if path.is_dir():
+            _get_node(path, create=True)
+            continue
+        suffix = path.suffix.lower()
+        if suffix in IMAGE_SUFFIXES:
+            _image_index.setdefault(path.stem.lower(), path)
+        elif suffix in ALLOWED_EXTENSIONS:
+            try:
+                _get_cached_data(path)
+            except Exception as e:
+                print(f"skip {path}: {e}", file=sys.stderr)
+
+
+def _match_folders(full_path: Path, folder_names: list[str]):
+    if not _index_ready:
+        return
+    node = _get_node(full_path, create=True)
+    for name in folder_names:
+        if name not in node.dirs:
+            _put_new_dir(full_path / name)
+
+    outdated = [n for n in node.dirs if n not in folder_names]
+    for name in outdated:
+        node.dirs.pop(name)
+
+
+def _match_files(full_path: Path, file_names: list[str]):
+    if not _index_ready:
+        return
+    node = _get_node(full_path, create=True)
+    for name in file_names:
+        if name not in node.files:
+            try:
+                _get_cached_data(full_path / name)
+            except Exception:
+                pass
+
+    outdated = [n for n in node.files if not (full_path / n).is_file()]
+    for name in outdated:
+        node.files.pop(name)
 
 @mcp.tool()
 def list_files(path: str = "") -> str:
@@ -75,16 +149,14 @@ def list_files(path: str = "") -> str:
     if not full_path.is_dir():
         raise ValueError(f"Not a directory: '{path}'")
 
-    with os.scandir(full_path) as entries:
-        files = [
-            entry.name for entry in entries
-            if entry.is_file() and entry.name.endswith(ALLOWED_EXTENSIONS)
-        ]
+    with os.scandir(full_path) as files:
+        files = [file.name for file in files if file.is_file() and file.name.endswith(ALLOWED_EXTENSIONS)]
+
+    _match_files(full_path, files) #перед проверкой if not files, чтобы проверить outdated
 
     if not files:
         return f"No files found in '{path or 'root'}'"
     return f"Files in '{path or 'root'}': ({len(files)} total)\n" + "\n".join(sorted(files))
-
 
 @mcp.tool()
 def list_folders(path: str = "") -> str:
@@ -98,20 +170,123 @@ def list_folders(path: str = "") -> str:
         obsidian://vault/list/folders/       → all folders in root
         obsidian://vault/list/folders/Notes  → folders in Notes
     """
+
     full_path = _resolve_safe(path)
 
     if not full_path.is_dir():
         raise ValueError(f"Not a directory: '{path}'")
 
-    with os.scandir(full_path) as entries:
-        folders = [
-            entry.name for entry in entries
-            if entry.is_dir() and not _is_ignored(Path(entry))
-        ]
+    folders = []
+    with os.scandir(full_path) as dirs:
+        for d in dirs:
+            if d.name in IGNORE_DIRS:
+                continue
+            try:
+                if d.is_dir():
+                    folders.append(d.name)
+            except OSError as e:
+                print(f"skip {d.path}: {e}", file=sys.stderr)  # stdout занят
+
+    _match_folders(full_path, folders) #перед проверкой if not files, чтобы проверить outdated
 
     if not folders:
         return f"No folders found in '{path or 'root'}'"
     return f"Folders in '{path or 'root'}': ({len(folders)} total)\n" + "\n".join(sorted(folders))
+
+def _get_cached_data(filepath: Path) -> FileEntity:
+    stats = filepath.stat()
+    node = _get_node(filepath.parent, create=True)
+    cached_data = node.files.get(filepath.name)
+    if not cached_data or cached_data.st_mtime_ns != stats.st_mtime_ns or cached_data.size != stats.st_size:
+        content = filepath.read_text(encoding="utf-8")
+        cached_data = node.files[filepath.name] = FileEntity(filepath.name, filepath, stats.st_mtime_ns, stats.st_size, content, content.lower())
+    return cached_data
+
+def _get_node(path: Path, create: bool = False) -> Optional[DirNode]:
+    cur_node = _index
+    for part in path.relative_to(OBSIDIAN_VAULT).parts:
+        child = cur_node.dirs.get(part)
+        if child is None:
+            if not create:
+                return None
+            child = cur_node.dirs[part] = DirNode(part, cur_node.path / part)
+        cur_node = child
+    return cur_node
+
+def _iter_files(node: DirNode):
+    yield from node.files.values()
+    for d in node.dirs.values():
+        yield from _iter_files(d)
+
+def _require_index():
+    if not _index_ready:
+        raise ValueError("Index is not built. Call tool 'build_index' first.")
+
+def _files_in(root: Path) -> list[FileEntity]:
+    node = _get_node(root)
+    if node is None:
+        return []
+    entities = []
+    for old in list(_iter_files(node)):
+        try:
+            entities.append(_get_cached_data(old.path))
+        except Exception:
+            parent_node = _get_node(old.path.parent)
+            if parent_node:
+                parent_node.files.pop(old.name, None)
+    return entities
+
+def _prune_hierarchy(node: DirNode, seen_files: set[Path], seen_dirs: set[Path]):
+    for name in [n for n, f in node.files.items() if f.path not in seen_files]:
+        del node.files[name]
+    for name in [n for n, d in node.dirs.items() if d.path not in seen_dirs]:
+        del node.dirs[name]
+    for d in node.dirs.values():
+        _prune_hierarchy(d, seen_files, seen_dirs)
+
+@mcp.tool()
+def build_index() -> str:
+    """
+    Build (or refresh) the in-memory hierarchical index of the vault: a tree of folders,
+    each holding its files (name, path, modification time, size, text) for every
+    .md/.txt/.json file, plus a map of image paths.
+
+    IMPORTANT: call this tool once at the start of a session, before the first use of
+    search_text or file_structure_extract. They work from the index and do not scan
+    the disk. Call it again if files or folders were created outside this server
+    (e.g. in Obsidian). Edits and deletions of already indexed files are picked up
+    automatically.
+    """
+    global _index_ready
+    seen_files: set[Path] = set()
+    seen_dirs: set[Path] = set()
+    skipped = 0
+    _image_index.clear()
+
+    for dirpath, dirnames, filenames in os.walk(OBSIDIAN_VAULT):
+        dirnames[:] = [d for d in dirnames if d not in IGNORE_DIRS]
+        _get_node(Path(dirpath), create=True)
+        seen_dirs.add(Path(dirpath))
+        for name in filenames:
+            p = Path(dirpath) / name
+            suffix = p.suffix.lower()
+            if suffix in IMAGE_SUFFIXES:
+                _image_index.setdefault(p.stem.lower(), p)
+                continue
+            if suffix not in ALLOWED_EXTENSIONS:
+                continue
+            try:
+                _get_cached_data(p)
+                seen_files.add(p)
+            except Exception as e:
+                skipped += 1
+                print(f"skip {p}: {e}", file=sys.stderr)  # stdout занят
+
+    _prune_hierarchy(_index, seen_files, seen_dirs)
+
+    _index_ready = True
+    return (f"Index built: {len(seen_files)} files in {len(seen_dirs)} folders, {len(_image_index)} images"
+            + (f", {skipped} skipped" if skipped else ""))
 
 @mcp.tool()
 def search_text(keytext : str, folder: str = "") -> str:
@@ -136,36 +311,33 @@ def search_text(keytext : str, folder: str = "") -> str:
     if not full_path.is_dir():
         return f"Not a directory: '{folder or 'root'}'"
 
-    if _is_ignored(full_path):
+    if _is_ignored(full_path.relative_to(OBSIDIAN_VAULT)):
         return f"Folder '{folder}' is in the ignore list"
 
+    _require_index()
+    files = _files_in(full_path)
+
     results = []
-    total_files = 0
+    total_files = len(files)
 
-    for file_path in full_path.rglob("*"):
-        if _is_ignored(file_path.parent):
-            continue
-        if file_path.suffix not in ALLOWED_EXTENSIONS:
-            continue
+    for file in files:
 
-        total_files += 1
-        try:
-            file_text = file_path.read_text(encoding="utf-8")
-        except Exception:
-            continue
-        content = file_text.lower()
+        file_path, content, lower = file.path, file.content, file.lower
 
-        if fixed_keytext in content:
+        if fixed_keytext in lower:
             contexts = []
             pos = 0
-            counts = content.count(fixed_keytext)
+            counts = lower.count(fixed_keytext)
+            if not counts:
+                continue
+
             while True:
-                index = content.find(fixed_keytext, pos)
+                index = lower.find(fixed_keytext, pos)
                 if index == -1:
                     break
                 start = max(0, index - SEARCH_CONTEXT_BEFORE)
-                end = min(len(file_text), index + SEARCH_CONTEXT_AFTER + len(fixed_keytext))
-                context = file_text[start:end].replace('\n', ' ').strip()
+                end = min(len(content), index + SEARCH_CONTEXT_AFTER + len(fixed_keytext))
+                context = content[start:end].replace('\n', ' ').strip()
                 contexts.append(context)
 
                 pos = index + 1
@@ -174,7 +346,7 @@ def search_text(keytext : str, folder: str = "") -> str:
                     break
 
             results.append({
-                "filename": file_path.name,
+                "path": file_path.relative_to(OBSIDIAN_VAULT).as_posix(),
                 "occurrences" : counts,
                 "contexts": contexts
             })
@@ -192,12 +364,12 @@ def search_text(keytext : str, folder: str = "") -> str:
     ]
 
     for i, res in enumerate(sorted_results[:SEARCH_MAX_FILES_IN_OUTPUT], 1):
-        output.append(f"{i}. {res['filename']}")
+        output.append(f"{i}. {res['path']}")
         output.append(f"   Occurrences: {res['occurrences']}")
-        if res['contexts']:
-            output.append(f"   Context: ...{res['contexts'][0]}...")
-            if res['occurrences'] > len(res['contexts']):
-                output.append(f"   (showing first {len(res['contexts'])} of {res['occurrences']} occurrences)")
+        for ctx in res["contexts"]:
+            output.append(f"   ...{ctx}...")
+        if res["occurrences"] > SEARCH_MAX_CONTEXTS_PER_FILE:
+            output.append(f"   (showing {SEARCH_MAX_CONTEXTS_PER_FILE} of {res['occurrences']} occurrences)")
         output.append("")
 
     if len(sorted_results) > SEARCH_MAX_FILES_IN_OUTPUT:
@@ -221,13 +393,13 @@ def write_file(filepath: str, content: str, mode: str = "w") -> str:
     """
     full_path = _resolve_safe(filepath, must_exist=False)
 
-    if _is_ignored(full_path):
+    if _is_ignored(full_path.relative_to(OBSIDIAN_VAULT)):
         return f"File '{filepath}' is in the ignore list"
 
     if not full_path.suffix:
         full_path = full_path.with_suffix(".md")
 
-    if full_path.suffix not in ALLOWED_EXTENSIONS:
+    if full_path.suffix.lower() not in ALLOWED_EXTENSIONS:
         return f"Unsupported file type: '{full_path.suffix}'. Allowed: {', '.join(ALLOWED_EXTENSIONS)}"
 
     if mode not in ["w", "a"]:
@@ -244,6 +416,11 @@ def write_file(filepath: str, content: str, mode: str = "w") -> str:
     except Exception as e:
         return f"Error writing file '{filepath}': {e}"
 
+    try:
+        _get_cached_data(full_path)   # словарь сразу видит новый/изменённый файл
+    except Exception:
+        pass
+
     chars_written = len(content)
     message = f"File '{full_path.name}' written successfully. ({chars_written} chars)"
 
@@ -254,43 +431,21 @@ def write_file(filepath: str, content: str, mode: str = "w") -> str:
 
 def _resolve_image_path(img_ref: str, base_path: Path) -> Optional[Path]:
 
-    global _image_cache
+    candidates = (OBSIDIAN_VAULT / img_ref,
+                  OBSIDIAN_VAULT / Path(img_ref).name,
+                  base_path / img_ref,
+                 #or another way (e.g. declare a global variable in config.py like IMAGE_VAULT
+                  )
 
-    cache_key = (str(base_path), img_ref)
+    for candidate in candidates:
+        candidate = candidate.resolve()
+        if candidate.is_relative_to(OBSIDIAN_VAULT) and candidate.is_file():
+            return candidate
 
-    if cache_key in _image_cache:
-        cached_path = _image_cache[cache_key]
-        if cached_path is None:
-            return None
-        if cached_path.exists() and cached_path.is_file():
-            return cached_path
-        del _image_cache[cache_key]
+    path = _image_index.get(Path(img_ref).stem.lower())
+    if path and path.is_file():
+        return path
 
-    direct_path = OBSIDIAN_VAULT / img_ref
-    if direct_path.is_file() and direct_path.is_relative_to(OBSIDIAN_VAULT):
-        _image_cache[cache_key] = direct_path
-        return direct_path
-
-    img_name = Path(img_ref).name
-    name_path = OBSIDIAN_VAULT / img_name
-    if name_path.is_file() and name_path.is_relative_to(OBSIDIAN_VAULT):
-        _image_cache[cache_key] = name_path
-        return name_path
-
-    relative_path = base_path / img_ref
-    if relative_path.is_file() and relative_path.is_relative_to(OBSIDIAN_VAULT):
-        _image_cache[cache_key] = relative_path
-        return relative_path
-
-    stem = Path(img_ref).stem
-
-    for path in OBSIDIAN_VAULT.rglob('*'):
-        if path.is_file() and path.stem.lower() == stem.lower():
-            if path.suffix.lower() in IMAGE_SUFFIXES:
-                _image_cache[cache_key] = path
-                return path
-
-    _image_cache[cache_key] = None
     return None
 
 
@@ -334,7 +489,6 @@ def _split_content_with_images(content: str, base_path: Path) -> list["types.Con
     last_end = 0
 
     for match in pattern.finditer(content):
-        # text before this image
         if match.start() > last_end:
             text_chunk = content[last_end:match.start()]
             if text_chunk:
@@ -412,17 +566,17 @@ def read_file(filepath: str, embed_images: bool = False):
 
     full_path = _resolve_safe(filepath)
 
-    if _is_ignored(full_path):
+    if _is_ignored(full_path.relative_to(OBSIDIAN_VAULT)):
         return f"File '{filepath}' is in the ignore list"
 
     if not full_path.is_file():
         raise ValueError(f"Not a file: '{filepath}'")
 
-    if full_path.suffix not in ALLOWED_EXTENSIONS:
+    if full_path.suffix.lower() not in ALLOWED_EXTENSIONS:
         raise ValueError(f"Unsupported file type: '{filepath}'. Allowed: {', '.join(ALLOWED_EXTENSIONS)}")
 
     try:
-        content = full_path.read_text(encoding="utf-8")
+        content = _get_cached_data(full_path).content
     except Exception as e:
         raise ValueError(f"Error reading file '{filepath}': {e}")
 
@@ -430,11 +584,11 @@ def read_file(filepath: str, embed_images: bool = False):
     if original_len > MAX_FILE_CHARS:
         content = content[:MAX_FILE_CHARS] + f"\n\n... [truncated, {original_len} chars total]"
 
-    if embed_images and full_path.suffix == '.md':
+    if embed_images and full_path.suffix.lower() == '.md':
         blocks = _split_content_with_images(content, full_path.parent)
 
         if len(blocks) == 1 and isinstance(blocks[0], types.TextContent):
-            return blocks[0].text
+            return blocks[0].content
         return blocks
 
     return content
@@ -444,73 +598,62 @@ def read_file(filepath: str, embed_images: bool = False):
 def file_structure_extract(filename: str, max_headers: int | None = None) -> str:
     """
     Extract hierarchical header tree from a Markdown file without content.
-    Searches for the file anywhere in the Obsidian vault by name.
+    Accepts a file name (searched anywhere in the vault) or a path inside the vault.
 
     Args:
-        filename: Name of the Markdown file to locate (with or without extension).
+        filename: File name ("article") or path ("Projects/article.md"), extension optional.
         max_headers: Maximum number of headers to extract.
 
     Returns:
         Tree representation of document headers with indentation.
     """
     try:
-        root = OBSIDIAN_VAULT # Path.cwd()
+        root = OBSIDIAN_VAULT
 
         if not root.exists():
             return f"Directory '{root}' does not exist"
 
+        name = filename.replace('\\', '/').strip('/')
         found_path = None
-        if '.' not in filename:
-            for path in root.rglob('*'):
-                if (path.is_file() and
-                    path.stem.lower() == filename.lower() and
-                    path.is_relative_to(OBSIDIAN_VAULT) and
-                    path.suffix.lower() in ALLOWED_EXTENSIONS):
-                    found_path = path
-                    break
+
+        if '/' in name:
+            candidate = _resolve_safe(name, must_exist=False)
+            candidates = ([candidate] if candidate.suffix.lower() in ALLOWED_EXTENSIONS
+                          else [candidate.with_name(candidate.name + ext) for ext in ALLOWED_EXTENSIONS])
+            found_path = next((c for c in candidates if c.is_file()), None)
         else:
-            for path in root.rglob('*'):
-                if (path.is_file() and
-                    path.name.lower() == filename.lower() and
-                    path.is_relative_to(OBSIDIAN_VAULT) and
-                    path.suffix.lower() in ALLOWED_EXTENSIONS):
-                    found_path = path
+
+            def _compare_name(p: Path):
+                return name.lower() in (p.stem.lower(), p.name.lower())
+
+            _require_index()
+
+            for file in _iter_files(_index):
+                if _compare_name(file.path) and file.path.is_file():
+                    found_path = file.path
                     break
 
         if not found_path:
-            return f"File '{filename}' not found in vault"
+            return f"File '{filename}' not found in index (if it is new, call build_index)"
 
         try:
-            content = found_path.read_text(encoding='utf-8')
+            content = _get_cached_data(found_path).content
         except Exception:
             return f"File '{filename}' cannot be read"
 
         headers = []
-        lines = content.splitlines()
-
-        for line in lines:
+        for line in content.splitlines():
             match = re.match(r'^(#{1,6})\s+(.+)$', line.strip())
             if match:
-                level = len(match.group(1))
-                title = match.group(2).strip()
-                headers.append({'level': level, 'title': title})
+                headers.append({'level': len(match.group(1)), 'title': match.group(2).strip()})
 
                 if max_headers and len(headers) >= max_headers:
                     break
 
         result = f"Document Structure: {found_path.name}\n"
-        stack = []
-
         for header in headers:
-            level = header['level']
-            title = header['title']
-
-            while stack and stack[-1]['level'] >= level:
-                stack.pop()
-
-            indent = "  " * (level - 1)
-            result += f"{indent}# {title}\n"
-            stack.append({'level': level, 'title': title})
+            indent = "  " * (header['level'] - 1)
+            result += f"{indent}# {header['title']}\n"
 
         return result
 

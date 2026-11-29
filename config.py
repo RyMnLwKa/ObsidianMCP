@@ -6,8 +6,7 @@ load_dotenv()
 
 DEFAULT_VAULT_PATH = os.getenv("DEFAULT_VAULT_PATH", "")
 OBSIDIAN_VAULT: Path = Path(os.getenv("OBSIDIAN_VAULT_PATH", DEFAULT_VAULT_PATH)).expanduser().resolve()
-
-
+#IMAGE_VAULT : Path = Path(os.getenv("IMAGE_VAULT", "")).expanduser().resolve()  can be used in _resolve_image_path as a global vault instead of candidates
 
 MCP_TRANSPORT: str = os.getenv("MCP_TRANSPORT", "ws")
 
@@ -19,9 +18,9 @@ WS_URL: str = f"ws://{WS_HOST}:{WS_PORT}"
 
 
 
-ALLOWED_EXTENSIONS: tuple[str, ...] = (".md", ".txt", ".json")
+ALLOWED_EXTENSIONS: tuple[str, ...] = (".md", ".txt") #".json"
 MAX_FILE_CHARS: int = 500_000
-IGNORE_DIRS: set[str] = {".git", "__pycache__", "venv", ".venv", ".idea"}
+IGNORE_DIRS: set[str] = {".git", "__pycache__", "venv", ".venv", ".idea", ".obsidian"}
 
 
 
@@ -57,11 +56,3 @@ SEARCH_MAX_FILES_IN_OUTPUT: int = 20
 
 STDIO_SERVER_COMMAND: str = "python3"
 STDIO_SERVER_ARGS: list[str] = ["server.py"]
-
-
-
-try:
-    from PIL import Image
-    PIL_AVAILABLE: bool = True
-except ImportError:
-    PIL_AVAILABLE: bool = False
